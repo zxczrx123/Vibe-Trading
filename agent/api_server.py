@@ -172,6 +172,7 @@ class LLMSettingsResponse(BaseModel):
     timeout_seconds: int
     max_retries: int
     reasoning_effort: str
+    request_format: str
     sse_timeout_seconds: int
     env_path: str
     providers: List[LLMProviderOption]
@@ -189,6 +190,7 @@ class UpdateLLMSettingsRequest(BaseModel):
     timeout_seconds: int = Field(120, ge=1, le=3600)
     max_retries: int = Field(2, ge=0, le=20)
     reasoning_effort: Optional[str] = None
+    request_format: Optional[str] = None
 
 
 class DataSourceSettingsResponse(BaseModel):
@@ -926,7 +928,8 @@ def _load_llm_providers() -> List[LLMProviderOption]:
 
 LLM_PROVIDERS = _load_llm_providers()
 LLM_PROVIDER_BY_NAME = {provider.name: provider for provider in LLM_PROVIDERS}
-LLM_REASONING_EFFORTS = {"", "low", "medium", "high", "max"}
+LLM_REASONING_EFFORTS = {"", "low", "medium", "high", "max", "xhigh"}
+LLM_REQUEST_FORMATS = {"responses", "chat"}
 LLM_API_KEY_PLACEHOLDERS = {"", "sk-or-v1-your-key-here", "sk-xxx", "xxx", "gsk_xxx"}
 TUSHARE_TOKEN_PLACEHOLDERS = {"", "your-tushare-token"}
 
@@ -1052,6 +1055,9 @@ def _build_llm_settings_response(values: Optional[Dict[str, str]] = None) -> LLM
     api_key = env_values.get(provider.api_key_env or "", "") if provider.api_key_env else ""
     api_key_configured = _is_configured_secret(api_key, LLM_API_KEY_PLACEHOLDERS)
     api_key_hint = None
+    request_format = env_values.get("OPENAICUSTOM_REQUEST_FORMAT", "responses").strip().lower()
+    if request_format not in LLM_REQUEST_FORMATS:
+        request_format = "responses"
     if provider.auth_type == "oauth":
         try:
             from src.providers.openai_codex import get_openai_codex_login_status
@@ -1073,6 +1079,7 @@ def _build_llm_settings_response(values: Optional[Dict[str, str]] = None) -> LLM
         timeout_seconds=_coerce_int(env_values.get("TIMEOUT_SECONDS", "120"), 120),
         max_retries=_coerce_int(env_values.get("MAX_RETRIES", "2"), 2),
         reasoning_effort=env_values.get("LANGCHAIN_REASONING_EFFORT", "").strip().lower(),
+        request_format=request_format,
         sse_timeout_seconds=_coerce_int(env_values.get("VIBE_TRADING_SSE_TIMEOUT", "90"), 90),
         env_path=_project_relative_path(ENV_PATH),
         providers=LLM_PROVIDERS,
@@ -1567,9 +1574,19 @@ async def update_llm_settings(payload: UpdateLLMSettingsRequest):
 
     reasoning_effort = (payload.reasoning_effort or "").strip().lower()
     if reasoning_effort not in LLM_REASONING_EFFORTS:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Reasoning effort must be low, medium, high, or max")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Reasoning effort must be low, medium, high, max, or xhigh")
 
     current_values = _read_settings_env_values()
+    current_request_format = current_values.get("OPENAICUSTOM_REQUEST_FORMAT", "responses").strip().lower()
+    if current_request_format not in LLM_REQUEST_FORMATS:
+        current_request_format = "responses"
+    request_format = (
+        payload.request_format.strip().lower()
+        if payload.request_format is not None
+        else current_request_format
+    )
+    if request_format not in LLM_REQUEST_FORMATS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Request format must be responses or chat")
     base_url = (payload.base_url if payload.base_url is not None else provider.default_base_url).strip()
     if provider.auth_type == "oauth":
         try:
@@ -1588,6 +1605,8 @@ async def update_llm_settings(payload: UpdateLLMSettingsRequest):
     }
     if reasoning_effort or "LANGCHAIN_REASONING_EFFORT" in current_values:
         updates["LANGCHAIN_REASONING_EFFORT"] = reasoning_effort
+    if provider.name == "openaicustom" or "OPENAICUSTOM_REQUEST_FORMAT" in current_values:
+        updates["OPENAICUSTOM_REQUEST_FORMAT"] = request_format
 
     if provider.api_key_env:
         if payload.clear_api_key:
@@ -2733,6 +2752,9 @@ async def commit_mandate_endpoint(payload: CommitMandateRequest):
     """
     if payload.consent_ack is not True:
         raise HTTPException(status_code=400, detail="consent_ack must be true to commit a mandate")
+    broker = payload.broker.strip().lower()
+    if _live_broker_disabled(broker):
+        raise HTTPException(status_code=400, detail=f"live broker is disabled: {broker}")
 
     from src.live.mandate.commit import CommitError, commit_mandate
 
@@ -2741,7 +2763,7 @@ async def commit_mandate_endpoint(payload: CommitMandateRequest):
     # number the model proposed. Best-effort — falls back to the proposal's own
     # ceilings (commit_mandate handles ceilings_ref=None) when the broker channel
     # is unavailable or the read fails (we never block a commit on a broker read).
-    broker_ceilings = _fetch_broker_ceilings(payload.broker)
+    broker_ceilings = _fetch_broker_ceilings(broker)
 
     try:
         result = commit_mandate(
@@ -2749,7 +2771,7 @@ async def commit_mandate_endpoint(payload: CommitMandateRequest):
             ordinal=payload.selected_ordinal,
             adjustments=payload.adjustments,
             consent_ack=payload.consent_ack,
-            broker=payload.broker,
+            broker=broker,
             account_ref=payload.account_ref,
             session_id=payload.session_id,
             ceilings_ref=broker_ceilings,
@@ -2829,12 +2851,36 @@ async def resume_live_endpoint(payload: LiveHaltRequest):
 # autonomously inside a committed mandate. None of these is an agent tool; they
 # are privileged surface actions like /mandate/commit and /live/halt.
 
+DISABLED_LIVE_BROKERS_ENV = "VIBE_TRADING_DISABLED_LIVE_BROKERS"
 
-def _known_live_brokers() -> List[str]:
-    """Return the recognized live-broker keys (SPEC §7.2)."""
+
+def _all_live_brokers() -> set[str]:
+    """Return every broker key that remains security-recognized."""
     from src.config.schema import LIVE_BROKER_SERVER_KEYS
 
-    return sorted(LIVE_BROKER_SERVER_KEYS)
+    return set(LIVE_BROKER_SERVER_KEYS)
+
+
+def _disabled_live_brokers() -> set[str]:
+    """Return live brokers hidden/disabled by operator runtime config.
+
+    This gates UI/runtime surfaces only. The config schema must continue to
+    recognize these brokers so live-broker URL/tool safety checks still apply.
+    """
+    raw = os.getenv(DISABLED_LIVE_BROKERS_ENV, "")
+    tokens = {part.strip().lower() for part in raw.split(",") if part.strip()}
+    if tokens & {"*", "all"}:
+        return _all_live_brokers()
+    return tokens & _all_live_brokers()
+
+
+def _live_broker_disabled(broker: str) -> bool:
+    return broker.strip().lower() in _disabled_live_brokers()
+
+
+def _known_live_brokers() -> List[str]:
+    """Return live-broker keys enabled for status/authorize/runner surfaces."""
+    return sorted(_all_live_brokers() - _disabled_live_brokers())
 
 
 def _oauth_token_present(broker: str) -> bool:
@@ -2944,11 +2990,13 @@ async def live_status_endpoint(broker: Optional[str] = Query(None, max_length=64
         target = broker.strip().lower()
         if not target:
             raise HTTPException(status_code=400, detail="broker must not be blank")
+        if _live_broker_disabled(target):
+            raise HTTPException(status_code=400, detail=f"live broker is disabled: {target}")
         brokers = [target]
     else:
         brokers = _known_live_brokers()
 
-    known = set(_known_live_brokers())
+    known = _all_live_brokers()
     statuses: List[LiveBrokerStatus] = []
     for key in brokers:
         statuses.append(
@@ -2979,8 +3027,10 @@ async def live_authorize_endpoint(payload: LiveAuthorizeRequest):
     broker = payload.broker.strip().lower()
     if not broker:
         raise HTTPException(status_code=400, detail="broker must not be blank")
-    if broker not in set(_known_live_brokers()):
+    if broker not in _all_live_brokers():
         raise HTTPException(status_code=400, detail=f"unknown live broker: {broker}")
+    if _live_broker_disabled(broker):
+        raise HTTPException(status_code=400, detail=f"live broker is disabled: {broker}")
 
     from src.trading.service import connector_profile_id_for_broker
 
@@ -3186,6 +3236,8 @@ async def start_runner_endpoint(payload: LiveRunnerControlRequest):
     broker = payload.broker.strip().lower()
     if not broker:
         raise HTTPException(status_code=400, detail="broker must not be blank")
+    if _live_broker_disabled(broker):
+        raise HTTPException(status_code=400, detail=f"live broker is disabled: {broker}")
     from src.trading.service import broker_supports_live_runner
 
     if not broker_supports_live_runner(broker):
@@ -3238,6 +3290,8 @@ async def stop_runner_endpoint(payload: LiveRunnerControlRequest):
     broker = payload.broker.strip().lower()
     if not broker:
         raise HTTPException(status_code=400, detail="broker must not be blank")
+    if _live_broker_disabled(broker):
+        raise HTTPException(status_code=400, detail=f"live broker is disabled: {broker}")
     from src.trading.service import broker_supports_live_runner
 
     if not broker_supports_live_runner(broker):

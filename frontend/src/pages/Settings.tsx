@@ -13,6 +13,7 @@ interface LLMFormState {
   timeout_seconds: number;
   max_retries: number;
   reasoning_effort: string;
+  request_format: string;
 }
 
 const fieldClass =
@@ -29,6 +30,7 @@ function toForm(settings: LLMSettings): LLMFormState {
     timeout_seconds: settings.timeout_seconds,
     max_retries: settings.max_retries,
     reasoning_effort: settings.reasoning_effort || "",
+    request_format: settings.request_format || "responses",
   };
 }
 
@@ -96,6 +98,7 @@ export function Settings() {
       provider: provider.name,
       model_name: provider.default_model,
       base_url: provider.default_base_url,
+      request_format: provider.name === "openaicustom" ? "responses" : form.request_format,
     });
     setApiKey("");
     setClearApiKey(false);
@@ -383,9 +386,24 @@ export function Settings() {
                 <option value="medium">medium</option>
                 <option value="high">high</option>
                 <option value="max">max</option>
+                <option value="xhigh">xhigh</option>
               </select>
               <span className={hintClass}>{"How hard the model thinks before answering. Higher is more thorough but slower; leave Off for fastest replies."}</span>
             </label>
+
+            {form.provider === "openaicustom" ? (
+              <label className="grid gap-2">
+                <span className={labelClass}>{"Request format"}</span>
+                <select
+                  value={form.request_format}
+                  onChange={(event) => setForm({ ...form, request_format: event.target.value })}
+                  className={fieldClass}
+                >
+                  <option value="responses">Responses API</option>
+                  <option value="chat">Chat Completions</option>
+                </select>
+              </label>
+            ) : null}
 
             <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
               <span className="font-medium text-foreground">{i18n.t("settings.saved")}: </span>

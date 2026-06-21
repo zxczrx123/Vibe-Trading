@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from pydantic import PrivateAttr
+
 from src.providers.capabilities import get_provider_capabilities
-from src.providers.llm import build_llm, provider_diagnostics
+from src.providers.llm import ChatOpenAIWithReasoning, build_llm, provider_diagnostics
 
 
 def test_provider_diagnostics_redacts_secrets_and_proxy_values() -> None:
@@ -90,6 +93,169 @@ def test_reasoning_effort_extra_body_is_openrouter_only() -> None:
             build_llm()
 
     assert captured["extra_body"] is None
+
+
+def test_openaicustom_uses_responses_api_reasoning_effort() -> None:
+    """Custom OpenAI-compatible endpoints should use Responses API reasoning."""
+    import src.providers.llm as llm_mod
+
+    llm_mod._dotenv_loaded = True
+    captured: dict = {}
+
+    class _FakeChatOpenAI:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    env = {
+        "LANGCHAIN_PROVIDER": "openaicustom",
+        "OPENAICUSTOM_API_KEY": "sk-custom",
+        "OPENAICUSTOM_BASE_URL": "https://example.test/v1",
+        "LANGCHAIN_MODEL_NAME": "gpt-5.5",
+        "LANGCHAIN_REASONING_EFFORT": "xhigh",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        with patch.object(llm_mod, "ChatOpenAIWithReasoning", _FakeChatOpenAI):
+            build_llm()
+
+    assert captured["use_responses_api"] is True
+    assert captured["reasoning"] == {"effort": "xhigh"}
+    assert captured["extra_body"] is None
+
+
+def test_openaicustom_can_use_chat_completions_format() -> None:
+    """Custom endpoints can opt out of Responses API for compatibility."""
+    import src.providers.llm as llm_mod
+
+    llm_mod._dotenv_loaded = True
+    captured: dict = {}
+
+    class _FakeChatOpenAI:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    env = {
+        "LANGCHAIN_PROVIDER": "openaicustom",
+        "OPENAICUSTOM_API_KEY": "sk-custom",
+        "OPENAICUSTOM_BASE_URL": "https://example.test/v1",
+        "OPENAICUSTOM_REQUEST_FORMAT": "chat",
+        "LANGCHAIN_MODEL_NAME": "gpt-5.5",
+        "LANGCHAIN_REASONING_EFFORT": "xhigh",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        with patch.object(llm_mod, "ChatOpenAIWithReasoning", _FakeChatOpenAI):
+            build_llm()
+
+    assert captured.get("use_responses_api") is None
+    assert "reasoning" not in captured
+    assert captured["extra_body"] is None
+
+
+def test_reasoning_payload_mutation_skips_responses_api_shape() -> None:
+    """Responses API payloads use input, not messages, so chat-only mutation must skip."""
+
+    class _ResponsesPayloadLLM(ChatOpenAIWithReasoning):
+        _vibe_provider: str | None = PrivateAttr(default="openaicustom")
+
+        def _capabilities(self):
+            return get_provider_capabilities("openaicustom", "gpt-5.5")
+
+    with patch.object(
+        ChatOpenAIWithReasoning.__mro__[1],
+        "_get_request_payload",
+        return_value={"model": "gpt-5.5", "input": [{"role": "user", "content": "hi"}]},
+    ):
+        llm = _ResponsesPayloadLLM(
+            model="gpt-5.5",
+            api_key="sk-test",
+            base_url="https://example.test/v1",
+            use_responses_api=True,
+        )
+        payload = llm._get_request_payload([{"role": "user", "content": "hi"}])
+
+    assert payload == {"model": "gpt-5.5", "input": [{"role": "user", "content": "hi"}]}
+
+
+def test_responses_api_null_annotations_are_normalized() -> None:
+    """Some OpenAI-compatible relays emit output_text.annotations=null."""
+    content = SimpleNamespace(type="output_text", annotations=None)
+    response = SimpleNamespace(
+        output=[
+            SimpleNamespace(
+                type="message",
+                content=[content],
+            )
+        ]
+    )
+
+    ChatOpenAIWithReasoning._normalize_responses_api_annotations(response)
+
+    assert content.annotations == []
+
+
+def test_stream_responses_normalizes_completed_event_annotations() -> None:
+    """Streaming Responses completed events carry the full response object."""
+    content = SimpleNamespace(type="output_text", annotations=None)
+    response_obj = SimpleNamespace(
+        output=[SimpleNamespace(type="message", content=[content])],
+    )
+    chunk = SimpleNamespace(type="response.completed", response=response_obj)
+
+    class _ContextManager:
+        def __enter__(self):
+            return iter([chunk])
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class _Responses:
+        def create(self, **kwargs: object) -> _ContextManager:
+            return _ContextManager()
+
+    class _RootClient:
+        responses = _Responses()
+
+    class _ResponsesStreamingLLM(ChatOpenAIWithReasoning):
+        _vibe_provider: str | None = PrivateAttr(default="openaicustom")
+
+    def _fake_convert(chunk_arg: object, *args: object, **kwargs: object):
+        assert chunk_arg is chunk
+        assert content.annotations == []
+        return 0, 0, 0, None
+
+    with patch.object(
+        ChatOpenAIWithReasoning,
+        "_get_request_payload",
+        return_value={"model": "gpt-5.5", "input": [{"role": "user", "content": "hi"}]},
+    ):
+        with patch("src.providers.llm._convert_responses_chunk_to_generation_chunk", _fake_convert):
+            llm = _ResponsesStreamingLLM(
+                model="gpt-5.5",
+                api_key="sk-test",
+                base_url="https://example.test/v1",
+                use_responses_api=True,
+            )
+            object.__setattr__(llm, "root_client", _RootClient())
+            list(llm._stream_responses([{"role": "user", "content": "hi"}]))
+
+
+def test_stream_routes_responses_api_to_normalized_streamer() -> None:
+    """Responses streaming must use the local normalization wrapper."""
+    calls: list[str] = []
+
+    class _ResponsesStreamingLLM(ChatOpenAIWithReasoning):
+        def _stream_responses(self, *args: object, **kwargs: object):
+            calls.append("local")
+            return iter(())
+
+    llm = _ResponsesStreamingLLM(
+        model="gpt-5.5",
+        api_key="sk-test",
+        base_url="https://example.test/v1",
+        use_responses_api=True,
+    )
+
+    assert list(llm._stream([{"role": "user", "content": "hi"}])) == []
+    assert calls == ["local"]
 
 
 def test_kimi_user_agent_header_is_moonshot_only() -> None:

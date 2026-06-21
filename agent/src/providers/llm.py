@@ -22,8 +22,16 @@ except ImportError:
 
 try:
     from langchain_openai import ChatOpenAI
+    from langchain_openai.chat_models.base import (
+        _construct_lc_result_from_responses_api,
+        _convert_responses_chunk_to_generation_chunk,
+        _is_pydantic_class,
+    )
 except ImportError:
     ChatOpenAI = None  # type: ignore
+    _construct_lc_result_from_responses_api = None  # type: ignore
+    _convert_responses_chunk_to_generation_chunk = None  # type: ignore
+    _is_pydantic_class = None  # type: ignore
 
 
 if ChatOpenAI is not None:
@@ -247,6 +255,114 @@ if ChatOpenAI is not None:
                 self._capture(choices[0]["delta"], gen.message)
             return gen
 
+        @staticmethod
+        def _normalize_responses_api_annotations(response: Any) -> None:
+            """Normalize relay Responses payloads before langchain-openai parses them."""
+            for output in getattr(response, "output", []) or []:
+                if getattr(output, "type", None) != "message":
+                    continue
+                for content in getattr(output, "content", []) or []:
+                    if (
+                        getattr(content, "type", None) == "output_text"
+                        and getattr(content, "annotations", None) is None
+                    ):
+                        content.annotations = []
+
+        def _generate(  # type: ignore[override]
+            self,
+            messages: list[Any],
+            stop: Optional[list[str]] = None,
+            run_manager: Any = None,
+            **kwargs: Any,
+        ) -> Any:
+            payload = self._get_request_payload(messages, stop=stop, **kwargs)
+            if not self.streaming and self._use_responses_api(payload):
+                original_schema_obj = kwargs.get("response_format")
+                if original_schema_obj and _is_pydantic_class(original_schema_obj):
+                    response = self.root_client.responses.parse(**payload)
+                elif self.include_response_headers:
+                    raw_response = self.root_client.with_raw_response.responses.create(**payload)
+                    response = raw_response.parse()
+                    self._normalize_responses_api_annotations(response)
+                    return _construct_lc_result_from_responses_api(
+                        response,
+                        schema=original_schema_obj,
+                        metadata={"headers": dict(raw_response.headers)},
+                    )
+                else:
+                    response = self.root_client.responses.create(**payload)
+                self._normalize_responses_api_annotations(response)
+                return _construct_lc_result_from_responses_api(
+                    response,
+                    schema=original_schema_obj,
+                    metadata=None,
+                )
+            return super()._generate(
+                messages,
+                stop=stop,
+                run_manager=run_manager,
+                **kwargs,
+            )
+
+        def _stream(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+            if self._use_responses_api({**kwargs, **self.model_kwargs}):
+                return self._stream_responses(*args, **kwargs)
+            return super()._stream(*args, **kwargs)
+
+        def _stream_responses(  # type: ignore[override]
+            self,
+            messages: list[Any],
+            stop: Optional[list[str]] = None,
+            run_manager: Any = None,
+            **kwargs: Any,
+        ) -> Any:
+            kwargs["stream"] = True
+            payload = self._get_request_payload(messages, stop=stop, **kwargs)
+            if self.include_response_headers:
+                raw_context_manager = self.root_client.with_raw_response.responses.create(**payload)
+                context_manager = raw_context_manager.parse()
+                headers = {"headers": dict(raw_context_manager.headers)}
+            else:
+                context_manager = self.root_client.responses.create(**payload)
+                headers = {}
+            original_schema_obj = kwargs.get("response_format")
+
+            with context_manager as response:
+                is_first_chunk = True
+                current_index = -1
+                current_output_index = -1
+                current_sub_index = -1
+                has_reasoning = False
+                for chunk in response:
+                    full_response = getattr(chunk, "response", None)
+                    if full_response is not None:
+                        self._normalize_responses_api_annotations(full_response)
+                    metadata = headers if is_first_chunk else {}
+                    (
+                        current_index,
+                        current_output_index,
+                        current_sub_index,
+                        generation_chunk,
+                    ) = _convert_responses_chunk_to_generation_chunk(
+                        chunk,
+                        current_index,
+                        current_output_index,
+                        current_sub_index,
+                        schema=original_schema_obj,
+                        metadata=metadata,
+                        has_reasoning=has_reasoning,
+                    )
+                    if generation_chunk:
+                        if run_manager:
+                            run_manager.on_llm_new_token(
+                                generation_chunk.text,
+                                chunk=generation_chunk,
+                            )
+                        is_first_chunk = False
+                        if "reasoning" in generation_chunk.message.additional_kwargs:
+                            has_reasoning = True
+                        yield generation_chunk
+
         def _get_request_payload(  # type: ignore[override]
             self,
             input_: Any,
@@ -262,6 +378,8 @@ if ChatOpenAI is not None:
             is absent, breaking ReAct continuations after a tool call (#39).
             """
             payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+            if not isinstance(payload.get("messages"), list):
+                return payload
             messages = super()._convert_input(input_).to_messages()
             caps = self._capabilities()
             for i, m in enumerate(payload["messages"]):
@@ -379,6 +497,12 @@ def _deepseek_adapter_mode() -> str:
         "openai_compatible": "openai-compatible",
     }
     return aliases.get(mode, mode or "auto")
+
+
+def _openaicustom_uses_responses_api() -> bool:
+    """Return whether the custom OpenAI provider should use Responses API."""
+    request_format = os.getenv("OPENAICUSTOM_REQUEST_FORMAT", "responses").strip().lower()
+    return request_format != "chat"
 
 
 def _build_native_deepseek(
@@ -559,6 +683,7 @@ def provider_diagnostics() -> dict[str, Any]:
             "send_reasoning_content": caps.send_reasoning_content,
             "gemini_thought_signatures": caps.gemini_thought_signatures,
             "openrouter_reasoning_body": caps.openrouter_reasoning_body,
+            "responses_api_by_default": caps.responses_api_by_default,
         },
     }
 
@@ -632,6 +757,10 @@ def build_llm(*, model_name: Optional[str] = None, callbacks: Any = None) -> Any
         "extra_body": {"reasoning": {"effort": effort}} if effort and caps.openrouter_reasoning_body else None,
         "vibe_provider": provider,
     }
+    if caps.responses_api_by_default and _openaicustom_uses_responses_api():
+        kwargs["use_responses_api"] = True
+        if effort:
+            kwargs["reasoning"] = {"effort": effort}
     if caps.default_headers:
         headers = dict(caps.default_headers)
         if caps.name == "moonshot":

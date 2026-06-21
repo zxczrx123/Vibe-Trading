@@ -22,13 +22,17 @@ from fastapi.testclient import TestClient
 import api_server
 
 
-def _client(tmp_path: Path, monkeypatch) -> TestClient:
+def _client(tmp_path: Path, monkeypatch, *, disabled_live_brokers: str | None = None) -> TestClient:
     # Redirect the runtime root (``~/.vibe-trading``) at the home boundary so the
     # live tree, HALT sentinel, mandate store, and proposal store all resolve
     # under tmp_path. get_runtime_root() == Path.home() / ".vibe-trading".
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path), raising=False)
     monkeypatch.setattr(api_server, "_runner_tasks", {}, raising=False)
     monkeypatch.setattr(api_server, "_runner_factory", None, raising=False)
+    if disabled_live_brokers is None:
+        monkeypatch.delenv(api_server.DISABLED_LIVE_BROKERS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(api_server.DISABLED_LIVE_BROKERS_ENV, disabled_live_brokers)
     return TestClient(api_server.app, client=("127.0.0.1", 50000))
 
 
@@ -74,6 +78,27 @@ def test_live_status_dormant_by_default(tmp_path: Path, monkeypatch) -> None:
     assert rh["mandate"] is None
     assert rh["runner"]["alive"] is False
     assert rh["halted"] is False
+
+
+def test_disabled_live_brokers_are_hidden_and_rejected(tmp_path: Path, monkeypatch) -> None:
+    client = _client(tmp_path, monkeypatch, disabled_live_brokers="ibkr,robinhood")
+
+    response = client.get("/live/status")
+
+    assert response.status_code == 200
+    assert response.json()["brokers"] == []
+
+    response = client.get("/live/status", params={"broker": "robinhood"})
+    assert response.status_code == 400
+    assert "disabled" in response.json()["detail"].lower()
+
+    response = client.post("/live/authorize", json={"broker": "robinhood"})
+    assert response.status_code == 400
+    assert "disabled" in response.json()["detail"].lower()
+
+    response = client.post("/live/runner/start", json={"broker": "robinhood"})
+    assert response.status_code == 400
+    assert "disabled" in response.json()["detail"].lower()
 
 
 def test_live_status_single_broker_filter(tmp_path: Path, monkeypatch) -> None:

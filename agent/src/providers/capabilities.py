@@ -24,6 +24,8 @@ class ProviderCapabilities:
             be normalized to ``""`` for strict providers.
         openrouter_reasoning_body: Whether ``extra_body.reasoning`` is a valid
             OpenRouter request option.
+        responses_api_by_default: Whether ChatOpenAI should use the Responses
+            API request surface for this provider by default.
         default_headers: Provider-scoped headers passed to ChatOpenAI.
         native_adapter_package: Optional native adapter package to report.
     """
@@ -36,6 +38,7 @@ class ProviderCapabilities:
     gemini_thought_signatures: bool = False
     normalize_assistant_content: bool = False
     openrouter_reasoning_body: bool = False
+    responses_api_by_default: bool = False
     default_headers: Mapping[str, str] = field(default_factory=dict)
     native_adapter_package: Optional[str] = None
 
@@ -83,6 +86,12 @@ _PROVIDERS: dict[str, ProviderCapabilities] = {
         "OPENROUTER_BASE_URL",
         capture_reasoning=True,
         openrouter_reasoning_body=True,
+    ),
+    "openaicustom": ProviderCapabilities(
+        "openaicustom",
+        "OPENAICUSTOM_API_KEY",
+        "OPENAICUSTOM_BASE_URL",
+        responses_api_by_default=True,
     ),
     "deepseek": ProviderCapabilities(
         "deepseek",

@@ -114,6 +114,101 @@ def test_update_llm_settings_persists_project_env(
     assert "sk-or-v1-your-key-here" not in env_text
 
 
+def test_update_llm_settings_accepts_openaicustom_xhigh(
+    client: TestClient, tmp_path: Path,
+) -> None:
+    response = client.put(
+        "/settings/llm",
+        json={
+            "provider": "openaicustom",
+            "model_name": "gpt-5.5",
+            "base_url": "https://example.test/v1",
+            "api_key": "custom-secret-value",
+            "temperature": 0.0,
+            "timeout_seconds": 120,
+            "max_retries": 2,
+            "reasoning_effort": "xhigh",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["provider"] == "openaicustom"
+    assert body["model_name"] == "gpt-5.5"
+    assert body["reasoning_effort"] == "xhigh"
+    assert body["request_format"] == "responses"
+    assert body["api_key_env"] == "OPENAICUSTOM_API_KEY"
+    assert body["api_key_configured"] is True
+    assert "custom-secret-value" not in response.text
+
+    env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "LANGCHAIN_PROVIDER=openaicustom" in env_text
+    assert "OPENAICUSTOM_BASE_URL=https://example.test/v1" in env_text
+    assert "OPENAICUSTOM_API_KEY=custom-secret-value" in env_text
+    assert "OPENAICUSTOM_REQUEST_FORMAT=responses" in env_text
+    assert "LANGCHAIN_REASONING_EFFORT=xhigh" in env_text
+
+
+def test_update_llm_settings_accepts_openaicustom_chat_format(
+    client: TestClient, tmp_path: Path,
+) -> None:
+    response = client.put(
+        "/settings/llm",
+        json={
+            "provider": "openaicustom",
+            "model_name": "gpt-5.5",
+            "base_url": "https://example.test/v1",
+            "api_key": "custom-secret-value",
+            "temperature": 0.0,
+            "timeout_seconds": 120,
+            "max_retries": 2,
+            "reasoning_effort": "xhigh",
+            "request_format": "chat",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["request_format"] == "chat"
+
+    env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "OPENAICUSTOM_REQUEST_FORMAT=chat" in env_text
+
+
+def test_update_llm_settings_preserves_existing_request_format_when_omitted(
+    client: TestClient, tmp_path: Path,
+) -> None:
+    (tmp_path / ".env").write_text(
+        "\n".join(
+            [
+                "LANGCHAIN_PROVIDER=openaicustom",
+                "LANGCHAIN_MODEL_NAME=gpt-5.5",
+                "OPENAICUSTOM_BASE_URL=https://example.test/v1",
+                "OPENAICUSTOM_API_KEY=custom-secret-value",
+                "OPENAICUSTOM_REQUEST_FORMAT=chat",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    response = client.put(
+        "/settings/llm",
+        json={
+            "provider": "openaicustom",
+            "model_name": "gpt-5.5",
+            "base_url": "https://example.test/v1",
+            "temperature": 0.0,
+            "timeout_seconds": 120,
+            "max_retries": 2,
+            "reasoning_effort": "xhigh",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["request_format"] == "chat"
+    assert "OPENAICUSTOM_REQUEST_FORMAT=chat" in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
 def test_get_data_source_settings_treats_placeholder_as_unconfigured(
     client: TestClient, tmp_path: Path,
 ) -> None:

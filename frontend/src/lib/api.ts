@@ -247,6 +247,7 @@ export interface LLMSettings {
   timeout_seconds: number;
   max_retries: number;
   reasoning_effort: string;
+  request_format: string;
   sse_timeout_seconds: number;
   env_path: string;
   providers: LLMProviderOption[];
@@ -262,6 +263,7 @@ export interface UpdateLLMSettingsRequest {
   timeout_seconds: number;
   max_retries: number;
   reasoning_effort?: string;
+  request_format?: string;
 }
 
 export interface DataSourceSettings {

@@ -18,6 +18,15 @@
     "api_key_required": true
   },
   {
+    "name": "openaicustom",
+    "label": "OpenAI Custom (Responses API)",
+    "api_key_env": "OPENAICUSTOM_API_KEY",
+    "base_url_env": "OPENAICUSTOM_BASE_URL",
+    "default_model": "gpt-5.5",
+    "default_base_url": "https://api.openai.com/v1",
+    "api_key_required": true
+  },
+  {
     "name": "openai-codex",
     "label": "OpenAI Codex (ChatGPT OAuth)",
     "api_key_env": null,

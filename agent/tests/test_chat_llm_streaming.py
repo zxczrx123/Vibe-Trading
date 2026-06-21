@@ -37,6 +37,18 @@ class _FakeChunk:
         return merged
 
 
+class _FakeResponsesChunk:
+    def __init__(self, content: list[dict[str, Any]]) -> None:
+        self.content = content
+        self.tool_calls: list[dict[str, Any]] = []
+        self.additional_kwargs: dict[str, Any] = {}
+        self.response_metadata = {"finish_reason": "stop"}
+        self.usage_metadata = None
+
+    def __add__(self, other: "_FakeResponsesChunk") -> "_FakeResponsesChunk":
+        return _FakeResponsesChunk([*self.content, *other.content])
+
+
 class _FakeStreamingLLM:
     def __init__(self, chunks: list[_FakeChunk] | None = None, exc: Exception | None = None) -> None:
         self.chunks = chunks or []
@@ -184,6 +196,30 @@ def test_should_cancel_absent_consumes_full_stream() -> None:
 
     assert seen == ["x", "y"]
     assert response.content == "xy"
+
+
+def test_stream_chat_handles_responses_api_text_blocks() -> None:
+    fake = _FakeStreamingLLM([
+        _FakeResponsesChunk([{"type": "text", "text": "o", "annotations": []}]),
+        _FakeResponsesChunk([{"type": "text", "text": "k", "annotations": []}]),
+    ])
+    seen: list[str] = []
+
+    response = _client(fake).stream_chat(
+        [{"role": "user", "content": "hi"}],
+        on_text_chunk=seen.append,
+    )
+
+    assert seen == ["o", "k"]
+    assert response.content == "ok"
+
+
+def test_parse_response_handles_responses_api_text_blocks() -> None:
+    response = ChatLLM._parse_response(
+        _FakeResponsesChunk([{"type": "text", "text": "ok", "annotations": []}])
+    )
+
+    assert response.content == "ok"
 
 
 def test_stream_failure_raises_provider_error_without_silent_fallback() -> None:

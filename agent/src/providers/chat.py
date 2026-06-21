@@ -26,6 +26,23 @@ def _dedupe_finish_reason(raw: str) -> str:
     )
 
 
+def _message_content_text(content: Any) -> str:
+    """Return assistant text from string or Responses API content blocks."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") in {"text", "output_text"} and isinstance(block.get("text"), str):
+            parts.append(block["text"])
+        elif block.get("type") == "refusal" and isinstance(block.get("refusal"), str):
+            parts.append(block["refusal"])
+    return "".join(parts)
+
+
 @dataclass
 class ToolCallRequest:
     """Tool call request returned by the LLM.
@@ -274,9 +291,10 @@ class ChatLLM:
             for chunk in llm.stream(messages, config=config):
                 if should_cancel and should_cancel():
                     break
-                if chunk.content and on_text_chunk:
+                chunk_text = _message_content_text(chunk.content)
+                if chunk_text and on_text_chunk:
                     if possible_dsml_text:
-                        pending_text += chunk.content
+                        pending_text += chunk_text
                         if _is_possible_dsml_tool_call_prefix(pending_text):
                             pass
                         else:
@@ -284,9 +302,9 @@ class ChatLLM:
                             on_text_chunk(pending_text)
                             pending_text = ""
                     else:
-                        on_text_chunk(chunk.content)
+                        on_text_chunk(chunk_text)
                 reasoning = getattr(chunk, "additional_kwargs", {}).get("reasoning_content")
-                if reasoning and not chunk.content and on_reasoning_chunk:
+                if reasoning and not chunk_text and on_reasoning_chunk:
                     on_reasoning_chunk(reasoning)
                 accumulated = chunk if accumulated is None else accumulated + chunk
             if accumulated is None:
@@ -363,11 +381,12 @@ class ChatLLM:
             )
             for index, tc in enumerate(ai_message.tool_calls)
         ]
-        dsml_tool_calls = [] if native_tool_calls else _parse_dsml_tool_calls(ai_message.content)
+        content = _message_content_text(ai_message.content)
+        dsml_tool_calls = [] if native_tool_calls else _parse_dsml_tool_calls(content)
         tool_calls = native_tool_calls or dsml_tool_calls
 
         return LLMResponse(
-            content="" if dsml_tool_calls else ai_message.content,
+            content="" if dsml_tool_calls else content,
             tool_calls=tool_calls,
             reasoning_content=ai_message.additional_kwargs.get("reasoning_content"),
             finish_reason=(

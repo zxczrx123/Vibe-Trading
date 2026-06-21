@@ -7,6 +7,9 @@ services:
       - agent/.env
     environment:
       - VIBE_TRADING_TRUST_DOCKER_LOOPBACK=1
+      # Hide unused live broker runtime channels in Docker by default. Export
+      # VIBE_TRADING_DISABLED_LIVE_BROKERS="" before compose up to re-enable all.
+      - VIBE_TRADING_DISABLED_LIVE_BROKERS=${VIBE_TRADING_DISABLED_LIVE_BROKERS-ibkr,robinhood}
       # Ollama runs on the host; from inside the container "localhost" is the
       # container itself, so default to reaching the host via host.docker.internal.
       # Override by exporting OLLAMA_BASE_URL (or setting it in a top-level .env)
